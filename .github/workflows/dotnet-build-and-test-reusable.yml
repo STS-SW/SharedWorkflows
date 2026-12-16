@@ -284,7 +284,8 @@ jobs:
           environment: dotnet
           install-quicktype: "false"
 
-      # The selection by the .workflow files and the semantic vectors need sts-tools 3.10.0 or later.
+      # The selection by the .workflow files and the semantic vectors need sts-tools 3.10.0 or later; the
+      # key and the folder of the embedding model cache (code-index model info) need 3.11.0.
       - name: Install sts-tools
         run: |
           dotnet nuget add source "https://nuget.pkg.github.com/StsSoftware/index.json" `
@@ -294,16 +295,34 @@ jobs:
       - name: Pin Latest STS SDKs
         run: sts-tools devops pin-sdk --folder ./Repo --registry-token "${{ secrets.RegistryToken }}"
 
+      # The pinned embedding model, as the installed tool knows it: the SHA-256 of the model file and the folder
+      # of this machine that holds its files. stdout carries only the JSON object; the banner goes to stderr.
+      - name: Read The Embedding Model
+        id: model
+        run: |
+          $json = sts-tools code-index model info --json
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "sts-tools code-index model info failed with exit code $LASTEXITCODE."
+            exit 1
+          }
+          $info = ($json | Out-String) | ConvertFrom-Json
+          if (-not $info.Sha256 -or -not $info.Folder) {
+            Write-Error "sts-tools code-index model info --json gave no Sha256 or no Folder: $json"
+            exit 1
+          }
+          Write-Host "Embedding model $($info.Id) ($($info.Revision)), SHA-256 $($info.Sha256), folder $($info.Folder)"
+          "sha256=$($info.Sha256)" >> $env:GITHUB_OUTPUT
+          "folder=$($info.Folder)" >> $env:GITHUB_OUTPUT
+
       # The embedding model (about 321 MB), downloaded by the tool from the public models release of this
-      # repository when the committed index carries vectors. The folder is the tool's model store on Linux
-      # (LocalApplicationData/sts-tools/models); the key is the SHA-256 of the model file, the one pinned in
-      # Sts.Tools.CodeIndex/Embedding/EmbeddingModel.cs: change both or neither. A cache miss costs a download,
-      # never a wrong vector: the tool verifies the SHA-256 of every file before loading it.
+      # repository when the committed index carries vectors. The key and the folder come from the tool (Read The
+      # Embedding Model), so a new model pinned in sts-tools changes both with no edit here. A cache miss costs a
+      # download, never a wrong vector: the tool verifies the SHA-256 of every file before loading it.
       - name: Cache The Embedding Model
         uses: actions/cache@v4
         with:
-          path: ~/.local/share/sts-tools/models
-          key: sts-code-index-model-1aafc4fcd63d2e6899e88402ff731e7c646c2e435048294a3cbc908a40d45d7c
+          path: ${{ steps.model.outputs.folder }}
+          key: sts-code-index-model-${{ steps.model.outputs.sha256 }}
 
       # The checkout folder is always ./Repo, so the name written on every document of the index comes from
       # the calling repository (a reusable workflow sees its caller's github context).
@@ -341,6 +360,61 @@ jobs:
             }
             exit $pushed
           }
+
+  # TEMPORARY - removed before the pull request. Checks on Linux, on a manual dispatch only, that the key and
+  # the folder of the embedding model cache come from the tool: the first run saves the cache, the second
+  # restores it. It checks out nothing and pushes nothing.
+  model-cache-probe:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.job-timeout-minutes }}
+    steps:
+      - name: Setup
+        uses: STS-SW/SharedWorkflows/.github/actions/setup@master
+        with:
+          environment: dotnet
+          install-quicktype: "false"
+
+      - name: Install sts-tools
+        run: |
+          dotnet nuget add source "https://nuget.pkg.github.com/StsSoftware/index.json" `
+            --name Sts.Software --username ci --password "${{ secrets.RegistryToken }}" --store-password-in-clear-text
+          dotnet tool install --global sts-tools
+
+      - name: Read The Embedding Model
+        id: model
+        run: |
+          $json = sts-tools code-index model info --json
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "sts-tools code-index model info failed with exit code $LASTEXITCODE."
+            exit 1
+          }
+          $info = ($json | Out-String) | ConvertFrom-Json
+          if (-not $info.Sha256 -or -not $info.Folder) {
+            Write-Error "sts-tools code-index model info --json gave no Sha256 or no Folder: $json"
+            exit 1
+          }
+          Write-Host "Embedding model $($info.Id) ($($info.Revision)), SHA-256 $($info.Sha256), folder $($info.Folder)"
+          "sha256=$($info.Sha256)" >> $env:GITHUB_OUTPUT
+          "folder=$($info.Folder)" >> $env:GITHUB_OUTPUT
+
+      - name: Cache The Embedding Model
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.model.outputs.folder }}
+          key: sts-code-index-model-${{ steps.model.outputs.sha256 }}
+
+      # Fills the folder the cache saves at the end of the job; on a hit it only verifies the restored files.
+      - name: Install The Embedding Model
+        run: sts-tools code-index model install
+
+      - name: Report The Probe
+        run: |
+          Write-Host "cache-hit: '${{ steps.cache.outputs.cache-hit }}'"
+          Write-Host "sha256   : ${{ steps.model.outputs.sha256 }}"
+          Write-Host "folder   : ${{ steps.model.outputs.folder }}"
+          Get-ChildItem -Recurse -File '${{ steps.model.outputs.folder }}' | ForEach-Object { Write-Host "$($_.Length) $($_.FullName)" }
 
   # A pull request into master/main comes from staging, or it is not a release. Without branch protection
   # (not available on the plan of these repositories) this is a red check, not a block.
