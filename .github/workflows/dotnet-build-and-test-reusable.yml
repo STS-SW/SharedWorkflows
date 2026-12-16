@@ -33,9 +33,9 @@ on:
         type: boolean
         default: false
       fail-fast:
-        description: "Cancel the other operating system's job as soon as one fails. Off, both jobs run to the end, so an intermittent failure on one system does not hide the result of the other and a rerun is not needed to learn it"
+        description: "Cancel the other operating system's job as soon as one fails. Off by default: both jobs run to the end, so a failure on one system does not hide the result of the other and a rerun is not needed to learn it, at the cost of the minutes of the job that would have been cancelled"
         type: boolean
-        default: true
+        default: false
       failure-artifact-paths:
         description: "Paths (one per line, relative to the workspace, the repository being cloned into ./Repo) uploaded as an artifact when the job fails - test results, captures, traces. Nothing is uploaded on success"
         type: string
@@ -227,6 +227,21 @@ jobs:
           $config = Join-Path $env:RUNNER_TEMP "build-once.workflow.json"
           '{ "BuildClean": false, "BuildForce": false }' | Set-Content -Path $config -Encoding utf8
           sts-tools devops run-workflow --folder ./Repo --filter "*.csproj" --tasks DotNetBuildAndTest --post-workflow-task PostDotNetWorkFlow --go-to-git-root --on-error-continue --is-workflow --config $config
+
+      # Every project packed on every test run, and pushed nowhere: PackWithoutPush packs each packable project and
+      # stops before the push, so no package and no tag leaves the runner (no token is passed). The release pushes
+      # to master/main only a head whose build-and-test is green, so a project that no longer packs blocks the
+      # release here, in the pull request, instead of failing the master/main pack job after the release. Windows
+      # only, as the pack job; after the tests (the default success() keeps it from running when they failed).
+      # The master/main pack job is unchanged: it packs again, on a fresh checkout, and publishes.
+      # FailOnUnbumpedVersion (sts-tools 3.12.0) is not passed yet: Sts.Lib.Web still has a published package
+      # whose code changed without a version bump (Sts.Dev.Tools IB 2026-08-20-guard-declared-version-against-the-feed).
+      - name: DotNet Pack Validation
+        if: ${{ !inputs.skip-pack && runner.os == 'Windows' && (inputs.platform == 'All' || inputs.platform == runner.os) }}
+        run: |
+          $config = Join-Path $env:RUNNER_TEMP "pack-validation.workflow.json"
+          '{ "PackWithoutPush": true }' | Set-Content -Path $config -Encoding utf8
+          sts-tools devops run-workflow --folder ./Repo --filter "*.csproj" --tasks DotNetPack --is-workflow --config $config
 
       # What a failed run leaves behind dies with the runner unless it is uploaded: the test results,
       # and whatever the tests themselves wrote to explain a failure. Without it an intermittent
